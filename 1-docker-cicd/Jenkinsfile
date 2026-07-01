@@ -1,0 +1,126 @@
+pipeline {
+    agent any
+
+    environment {
+        // ── Configure these in Jenkins Credentials ──
+        DOCKERHUB_CREDENTIALS = credentials('dockerhub-credentials')
+        DOCKERHUB_USER        = "${DOCKERHUB_CREDENTIALS_USR}"
+        IMAGE_NAME            = "${DOCKERHUB_USER}/devops-showcase-app"
+        IMAGE_TAG             = "${BUILD_NUMBER}"
+        IMAGE_LATEST          = "${IMAGE_NAME}:latest"
+        IMAGE_VERSIONED       = "${IMAGE_NAME}:${IMAGE_TAG}"
+    }
+
+    options {
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 20, unit: 'MINUTES')
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                echo "📥 Checking out source code..."
+                checkout scm
+                sh 'echo "Branch: $GIT_BRANCH | Commit: $GIT_COMMIT"'
+            }
+        }
+
+        stage('Install & Test') {
+            steps {
+                echo "🧪 Running unit tests..."
+                dir('1-docker-cicd') {
+                    sh '''
+                        python3 -m venv venv
+                        . venv/bin/activate
+                        pip install -r app/requirements.txt
+                        pytest tests/ -v --tb=short
+                    '''
+                }
+            }
+            post {
+                always {
+                    echo "Test stage complete."
+                }
+            }
+        }
+
+        stage('Build Docker Image') {
+            steps {
+                echo "🐳 Building Docker image: ${IMAGE_VERSIONED}"
+                dir('1-docker-cicd') {
+                    sh "docker build -t ${IMAGE_VERSIONED} -t ${IMAGE_LATEST} ."
+                }
+            }
+        }
+
+        stage('Smoke Test Image') {
+            steps {
+                echo "💨 Running container smoke test..."
+                sh """
+                    docker run -d --name smoke-test -p 5001:5000 \
+                        -e APP_ENV=test ${IMAGE_VERSIONED}
+                    sleep 5
+                    curl -f http://localhost:5001/health || (docker logs smoke-test && exit 1)
+                    curl -f http://localhost:5001/ || exit 1
+                    echo "✅ Smoke test passed"
+                """
+            }
+            post {
+                always {
+                    sh 'docker stop smoke-test && docker rm smoke-test || true'
+                }
+            }
+        }
+
+        stage('Push to DockerHub') {
+            when {
+                branch 'main'
+            }
+            steps {
+                echo "🚀 Pushing image to DockerHub..."
+                sh """
+                    echo ${DOCKERHUB_CREDENTIALS_PSW} | \
+                        docker login -u ${DOCKERHUB_USER} --password-stdin
+                    docker push ${IMAGE_VERSIONED}
+                    docker push ${IMAGE_LATEST}
+                    echo "✅ Pushed: ${IMAGE_VERSIONED}"
+                """
+            }
+            post {
+                always {
+                    sh 'docker logout || true'
+                }
+            }
+        }
+
+        stage('Cleanup') {
+            steps {
+                echo "🧹 Cleaning up local images..."
+                sh """
+                    docker rmi ${IMAGE_VERSIONED} || true
+                    docker rmi ${IMAGE_LATEST} || true
+                    docker image prune -f || true
+                """
+            }
+        }
+    }
+
+    post {
+        success {
+            echo """
+            ✅ Pipeline SUCCESS
+            Image: ${IMAGE_VERSIONED}
+            Branch: ${GIT_BRANCH}
+            Build: #${BUILD_NUMBER}
+            """
+        }
+        failure {
+            echo "❌ Pipeline FAILED — check logs above."
+        }
+        always {
+            cleanWs()
+        }
+    }
+}
